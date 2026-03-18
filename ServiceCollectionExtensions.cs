@@ -15,7 +15,7 @@ public static class ServiceCollectionExtensions
     /// </summary>
     /// <param name="services">服务集合</param>
     /// <param name="configure">配置委托</param>
-    public static IServiceCollection AddRedis(this IServiceCollection services, Action<RedisOptions> configure)
+    public static IServiceCollection AddRedisService(this IServiceCollection services, Action<RedisOptions> configure)
     {
         var options = new RedisOptions();
         configure(options);
@@ -46,9 +46,9 @@ public static class ServiceCollectionExtensions
     /// </summary>
     /// <param name="services">服务集合</param>
     /// <param name="connectionString">Redis 连接字符串</param>
-    public static IServiceCollection AddRedis(this IServiceCollection services, string connectionString)
+    public static IServiceCollection AddRedisService(this IServiceCollection services, string connectionString)
     {
-        return services.AddRedis(options => options.ConnectionString = connectionString);
+        return services.AddRedisService(options => options.ConnectionString = connectionString);
     }
 
     /// <summary>
@@ -57,7 +57,7 @@ public static class ServiceCollectionExtensions
     /// <param name="services">服务集合</param>
     /// <param name="name">健康检查名称，默认 "redis"</param>
     /// <param name="tags">健康检查标签</param>
-    public static IServiceCollection AddRedisHealthCheck(
+    public static IServiceCollection AddRedisHealthCheckService(
         this IServiceCollection services, string name = "redis", params string[] tags)
     {
         services.AddHealthChecks()

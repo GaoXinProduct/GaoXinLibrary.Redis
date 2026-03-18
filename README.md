@@ -38,7 +38,7 @@ dotnet add package GaoXinLibrary.Redis
 
 ```csharp
 // 方式一：详细配置
-builder.Services.AddRedis(options =>
+builder.Services.AddRedisService(options =>
 {
     options.Host = "localhost";
     options.Port = 6379;
@@ -48,10 +48,10 @@ builder.Services.AddRedis(options =>
 });
 
 // 方式二：连接字符串
-builder.Services.AddRedis("localhost:6379,password=your_password,defaultDatabase=0");
+builder.Services.AddRedisService("localhost:6379,password=your_password,defaultDatabase=0");
 
 // 注册健康检查（可选）
-builder.Services.AddRedisHealthCheck();
+builder.Services.AddRedisHealthCheckService();
 ```
 
 ### 2. String 缓存
