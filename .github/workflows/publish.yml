@@ -11,7 +11,7 @@ permissions:
   packages: write
 
 env:
-  PROJECT_PATH: GaoXinLibrary.RabbitMQ.csproj
+  PROJECT_PATH: GaoXinLibrary.Redis.csproj
   GHPKG_FEED: https://nuget.pkg.github.com/GaoXinProduct/index.json
   NAMESPACE: GaoXinProduct
 
