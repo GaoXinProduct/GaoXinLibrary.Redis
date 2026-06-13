@@ -4,4 +4,6 @@
 
 /obj
 /bin
+**/obj/
+**/bin/
 /.vs
