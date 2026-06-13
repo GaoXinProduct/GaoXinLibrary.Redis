@@ -1,8 +1,8 @@
 namespace GaoXinLibrary.Redis;
 
 /// <summary>
-/// 分布式锁句柄，支持自动续期（Watchdog）与安全释放。
-/// <para>基于 Redlock 算法核心思想：唯一标识值 + Lua 原子操作 + 自动续期 + 时钟漂移补偿。</para>
+/// 单 Redis 实例分布式锁句柄，支持自动续期（Watchdog）与安全释放。
+/// <para>基于 SET NX 互斥、唯一标识值、Lua 原子释放/续期和自动续期；不等同于多节点 quorum Redlock。</para>
 /// <para>使用 <c>await using</c> 确保锁在作用域结束时自动释放。</para>
 /// </summary>
 public interface IDistributedLock : IAsyncDisposable

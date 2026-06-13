@@ -4,7 +4,7 @@ using StackExchange.Redis;
 namespace GaoXinLibrary.Redis;
 
 /// <summary>
-/// 分布式锁句柄实现（Redlock 算法 + Watchdog 自动续期）
+/// 单 Redis 实例分布式锁句柄实现（SET NX + Lua + Watchdog 自动续期）
 /// </summary>
 internal sealed class DistributedLock : IDistributedLock
 {
@@ -152,7 +152,6 @@ internal sealed class DistributedLock : IDistributedLock
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
-        _disposed = true;
 
         if (_renewTimer != null)
         {
@@ -171,6 +170,7 @@ internal sealed class DistributedLock : IDistributedLock
             }
         }
 
+        _disposed = true;
         _lockLostCts.Dispose();
     }
 }
