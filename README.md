@@ -19,7 +19,7 @@ dotnet add package GaoXinLibrary.Redis
 - **HyperLogLog** — PFADD/PFCOUNT/PFMERGE 基数估算
 - **Geo 地理位置** — GEOADD/GEODIST/GEOPOS/GEOHASH/GEOSEARCH 附近搜索，支持批量获取
 - **Stream 消息流** — XADD/XREAD/XRANGE/XDEL/XTRIM/XINFO/消费者组（XGROUP/XREADGROUP/XACK/XPENDING/XCLAIM/DELCONSUMER/DESTROY）
-- **分布式锁（Redlock 增强）** — 基础锁（SET NX + Lua 原子释放/续期）、自旋重试+随机退避、Watchdog 自动续期、锁丢失感知、`ExecuteWithLockAsync` 一行搞定
+- **单 Redis 实例分布式锁** — 基础锁（SET NX + Lua 原子释放/续期）、自旋重试+随机退避、Watchdog 自动续期、锁丢失感知、`ExecuteWithLockAsync` 一行搞定
 - **发布/订阅** — `PublishAsync` / `SubscribeAsync` / 模式订阅（PSUBSCRIBE）
 - **事务** — `CreateTransaction` / `ExecuteTransactionAsync` 支持条件（Condition）
 - **Lua 脚本** — `ScriptEvaluateAsync` / `ScriptLoadAsync` 预加载脚本
@@ -52,6 +52,18 @@ builder.Services.AddRedisService("localhost:6379,password=your_password,defaultD
 
 // 注册健康检查（可选）
 builder.Services.AddRedisHealthCheckService();
+
+// 注册多节点 quorum 分布式锁（可选，节点应为独立 Redis 主节点）
+builder.Services.AddQuorumRedisLockService(options =>
+{
+    options.ConnectionStrings =
+    [
+        "redis-1:6379",
+        "redis-2:6379",
+        "redis-3:6379"
+    ];
+    options.KeyPrefix = "myapp:";
+});
 ```
 
 ### 2. String 缓存
@@ -550,9 +562,9 @@ public class EventStreamService
 }
 ```
 
-### 12. 分布式锁（Redlock 增强）
+### 12. 单 Redis 实例分布式锁
 
-基于 Redlock 算法核心思想实现：唯一标识值 + Lua 原子操作 + 自旋重试（随机退避） + Watchdog 自动续期 + 锁丢失感知。
+基于单 Redis 实例实现：唯一标识值 + Lua 原子操作 + 自旋重试（随机退避） + Watchdog 自动续期 + 锁丢失感知。该实现不是多节点 quorum Redlock。
 
 ```csharp
 public class OrderService
@@ -838,7 +850,7 @@ public class KeyManagementService
         await _redis.DeleteAsync("key1");
         await _redis.DeleteAsync("key1", "key2", "key3"); // 批量删除
 
-        // 通配符删除（基于 Lua 脚本，注意生产环境数据量）
+        // 通配符删除（基于 SCAN 分批遍历）
         await _redis.DeleteByPatternAsync("temp:*");
 
         // SCAN 安全遍历（生产环境推荐，不阻塞 Redis）
@@ -956,7 +968,7 @@ var cached = await redis.GetAsync<User>("user:1001");
 | **Geo** | 附近的人/店、距离计算 | GEOADD: O(log N)，GEOSEARCH: O(N+log M) |
 | **Stream** | 事件溯源、消息队列、日志 | XADD: O(1)，XREAD: O(N) |
 
-## 分布式锁说明（Redlock 增强）
+## 分布式锁说明（单 Redis 实例）
 
 ### API 一览
 
@@ -965,7 +977,7 @@ var cached = await redis.GetAsync<User>("user:1001");
 | `LockAsync` | 单次尝试获取锁（SET NX PX 原子操作） |
 | `LockReleaseAsync` | Lua 原子释放（compare-and-delete，防止误删他人锁） |
 | `LockExtendAsync` | Lua 原子续期（compare-and-pexpire，防止续期他人锁） |
-| `LockWithRetryAsync` | 自旋重试 + 随机退避（Redlock 推荐策略，避免惊群效应） |
+| `LockWithRetryAsync` | 自旋重试 + 随机退避，避免惊群效应 |
 | `LockQueryAsync` | 查询锁的当前持有者标识值 |
 | `LockTimeToLiveAsync` | 查询锁 Key 的剩余 TTL |
 | `AcquireLockAsync` (单次) | 获取 Watchdog 自动续期锁句柄（`IAsyncDisposable`，Dispose 自动释放） |
@@ -988,7 +1000,7 @@ var cached = await redis.GetAsync<User>("user:1001");
 | `ReleaseAsync` | 手动释放 |
 | `DisposeAsync` | 停止续期并释放锁 |
 
-### Redlock 安全特性
+### 安全特性
 
 - **唯一标识值** — `AcquireLockAsync` 内部使用 `Guid.NewGuid().ToString("N")`，防止误删他人锁
 - **Lua 原子操作** — 释放/续期均通过 Lua 脚本保证 compare-and-operate 原子性
@@ -996,6 +1008,31 @@ var cached = await redis.GetAsync<User>("user:1001");
 - **Watchdog 自动续期** — 后台定时器（默认 expiry / 3 间隔）自动延长锁 TTL，防止业务未完成锁就过期
 - **锁丢失感知** — `LockLostToken` + `LockLost` 事件，续期失败时自动通知业务层
 - **联合取消令牌** — `ExecuteWithLockAsync` 将外部 CancellationToken 和 LockLostToken 合并，任一取消均中止操作
+
+> 如果需要多节点 quorum 级别的 Redlock 语义，需要额外使用多个独立 Redis 主节点实现投票；本库当前锁实现是单 Redis 实例互斥锁。
+
+## 多节点 quorum 分布式锁
+
+`IQuorumRedisLockService` 使用多个独立 Redis 主节点执行同一个锁请求，仅当成功节点数达到多数派（`N / 2 + 1`）且获取耗时小于锁 TTL 时才返回锁句柄。获取失败会释放已成功写入的部分节点。
+
+```csharp
+public class SettlementService(IQuorumRedisLockService locks)
+{
+    public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        await locks.ExecuteWithLockAsync(
+            "settlement:daily",
+            TimeSpan.FromSeconds(30),
+            async ct =>
+            {
+                await DoWorkAsync(ct);
+            },
+            cancellationToken);
+    }
+}
+```
+
+> quorum 锁需要多个互相独立的 Redis 主节点；不要把同一主从复制组的副本当作独立投票节点。
 
 ### 使用建议
 
@@ -1064,7 +1101,7 @@ var connection = redis.GetConnectionMultiplexer(); // IConnectionMultiplexer
 
 **Q：`DeleteByPatternAsync` 在生产环境是否安全？**
 
-此方法使用 `KEYS` 命令扫描匹配的 Key，在数据量极大时可能阻塞 Redis。生产环境建议使用 `ScanKeysAsync`（基于 SCAN，不阻塞）逐批处理。
+此方法基于 `SCAN` 分批遍历匹配的 Key 后批量删除，避免使用 `KEYS` 一次性扫描整个 Keyspace。
 
 **Q：List 和 Stream 如何选择做消息队列？**
 
