@@ -68,4 +68,34 @@ public static class ServiceCollectionExtensions
                 tags));
         return services;
     }
+
+    /// <summary>
+    /// 注册多 Redis 独立主节点 quorum 分布式锁服务。
+    /// </summary>
+    /// <param name="services">服务集合</param>
+    /// <param name="configure">配置委托</param>
+    public static IServiceCollection AddQuorumRedisLockService(
+        this IServiceCollection services, Action<QuorumRedisLockOptions> configure)
+    {
+        var options = new QuorumRedisLockOptions();
+        configure(options);
+
+        Validator.ValidateObject(options, new ValidationContext(options), validateAllProperties: true);
+
+        services.Configure(configure);
+        services.TryAddSingleton<IQuorumRedisLockService>(sp =>
+        {
+            var configuredOptions = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<QuorumRedisLockOptions>>().Value;
+            var connections = configuredOptions.ConnectionStrings
+                .Select(connectionString => ConnectionMultiplexer.Connect(connectionString))
+                .ToArray();
+            var logger = sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QuorumRedisLockService>>();
+            return new QuorumRedisLockService(
+                connections,
+                Microsoft.Extensions.Options.Options.Create(configuredOptions),
+                logger);
+        });
+
+        return services;
+    }
 }
