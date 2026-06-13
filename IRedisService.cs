@@ -26,7 +26,7 @@ public interface IRedisService
     /// <summary>批量删除多个 Key</summary>
     Task<long> DeleteAsync(params string[] keys);
 
-    /// <summary>通配符批量删除 Key（基于 Lua 脚本）</summary>
+    /// <summary>通配符批量删除 Key（基于 SCAN 分批遍历）</summary>
     Task<long> DeleteByPatternAsync(string pattern);
 
     /// <summary>使用 SCAN 安全遍历匹配的 Key（生产环境推荐替代 KEYS）</summary>
@@ -50,7 +50,7 @@ public interface IRedisService
     /// <summary>重命名 Key</summary>
     Task<bool> KeyRenameAsync(string oldKey, string newKey);
 
-    /// <summary>随机返回一个 Key</summary>
+    /// <summary>随机返回一个 Key（配置 KeyPrefix 时返回不含前缀的 Key）</summary>
     Task<string?> KeyRandomAsync();
 
     /// <summary>以 DUMP 格式序列化 Key 的值</summary>
@@ -490,7 +490,7 @@ public interface IRedisService
     /// <summary>删除消费者组（XGROUP DESTROY）</summary>
     Task<bool> StreamDeleteConsumerGroupAsync(string key, string groupName);
 
-    // ==================== 分布式锁（Redlock 增强） ====================
+    // ==================== 单 Redis 实例分布式锁 ====================
 
     /// <summary>
     /// 尝试获取分布式锁（单次尝试，SET NX PX 原子操作）。
@@ -513,7 +513,7 @@ public interface IRedisService
     Task<bool> LockExtendAsync(string key, string value, TimeSpan expiry);
 
     /// <summary>
-    /// 尝试获取分布式锁，支持自旋重试与随机退避（Redlock 推荐策略）。
+    /// 尝试获取单 Redis 实例分布式锁，支持自旋重试与随机退避。
     /// <para>每次重试之间添加随机抖动（jitter），避免多客户端同时竞争导致的惊群效应。</para>
     /// </summary>
     /// <param name="key">锁的 Key</param>
@@ -555,7 +555,7 @@ public interface IRedisService
 
     /// <summary>
     /// 获取自动续期的分布式锁句柄（Watchdog 模式 + 自旋重试）。
-    /// <para>结合 Redlock 重试策略与 Watchdog 自动续期，适用于高竞争场景。</para>
+    /// <para>结合随机退避重试与 Watchdog 自动续期，适用于高竞争场景。</para>
     /// </summary>
     /// <param name="key">锁的 Key</param>
     /// <param name="expiry">锁的过期时间</param>

@@ -1,6 +1,7 @@
 using System.Linq.Expressions;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -40,6 +41,11 @@ internal sealed class RedisService : IRedisService, IDisposable
         string.IsNullOrEmpty(_keyPrefix) ? key : $"{_keyPrefix}{key}";
 
     private RedisKey PrefixRedisKey(string key) => (RedisKey)PrefixKey(key);
+
+    private string StripKeyPrefix(string key) =>
+        !string.IsNullOrEmpty(_keyPrefix) && key.StartsWith(_keyPrefix, StringComparison.Ordinal)
+            ? key[_keyPrefix.Length..]
+            : key;
 
     private RedisValue ToRedisValue<T>(T value) =>
         value is string s ? s : JsonSerializer.Serialize(value, _jsonOptions);
@@ -83,17 +89,25 @@ internal sealed class RedisService : IRedisService, IDisposable
     /// <inheritdoc />
     public async Task<long> DeleteByPatternAsync(string pattern)
     {
-        var keyPattern = PrefixKey(pattern);
-        const string luaScript = """
-            local keys = redis.call('keys', ARGV[1])
-            for i=1,#keys,5000 do
-                redis.call('del', unpack(keys, i, math.min(i+4999, #keys)))
-            end
-            return #keys
-            """;
+        const int batchSize = 500;
+        var deleted = 0L;
+        var batch = new List<RedisKey>(batchSize);
 
-        var result = await _db.ScriptEvaluateAsync(luaScript, values: [keyPattern]);
-        return (long)result;
+        await foreach (var key in ScanPrefixedRedisKeysAsync(pattern, pageSize: 250))
+        {
+            batch.Add(key);
+            if (batch.Count < batchSize) continue;
+
+            deleted += await _db.KeyDeleteAsync(batch.ToArray());
+            batch.Clear();
+        }
+
+        if (batch.Count > 0)
+        {
+            deleted += await _db.KeyDeleteAsync(batch.ToArray());
+        }
+
+        return deleted;
     }
 
     /// <inheritdoc />
@@ -103,15 +117,29 @@ internal sealed class RedisService : IRedisService, IDisposable
     private async IAsyncEnumerable<string> ScanKeysAsyncCore(
         string pattern, int pageSize, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var server = GetServer();
-        var prefixedPattern = PrefixKey(pattern);
-        await foreach (var key in server.KeysAsync(
-            database: _db.Database, pattern: prefixedPattern, pageSize: pageSize).WithCancellation(cancellationToken))
+        await foreach (var key in ScanPrefixedRedisKeysAsync(pattern, pageSize, cancellationToken))
         {
-            var keyStr = key.ToString();
-            yield return !string.IsNullOrEmpty(_keyPrefix) && keyStr.StartsWith(_keyPrefix!)
-                ? keyStr[_keyPrefix!.Length..]
-                : keyStr;
+            yield return StripKeyPrefix(key.ToString());
+        }
+    }
+
+    private async IAsyncEnumerable<RedisKey> ScanPrefixedRedisKeysAsync(
+        string pattern, int pageSize, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var prefixedPattern = PrefixKey(pattern);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var endpoint in _connection.GetEndPoints())
+        {
+            var server = _connection.GetServer(endpoint);
+            await foreach (var key in server.KeysAsync(
+                database: _db.Database, pattern: prefixedPattern, pageSize: pageSize).WithCancellation(cancellationToken))
+            {
+                if (seen.Add(key.ToString()))
+                {
+                    yield return key;
+                }
+            }
         }
     }
 
@@ -143,7 +171,7 @@ internal sealed class RedisService : IRedisService, IDisposable
     public async Task<string?> KeyRandomAsync()
     {
         var result = await _db.ExecuteAsync("RANDOMKEY");
-        return result.IsNull ? null : result.ToString();
+        return result.IsNull ? null : StripKeyPrefix(result.ToString());
     }
 
     /// <inheritdoc />
@@ -322,18 +350,8 @@ internal sealed class RedisService : IRedisService, IDisposable
         foreach (var prop in properties)
         {
             var valueObj = prop.GetValue(entity);
-            string value;
 
-            if (prop.PropertyType.IsEnum)
-            {
-                value = Convert.ToInt64(valueObj).ToString();
-            }
-            else
-            {
-                value = valueObj?.ToString() ?? string.Empty;
-            }
-
-            hashEntries.Add(new HashEntry(prop.Name, value));
+            hashEntries.Add(new HashEntry(prop.Name, ToHashRedisValue(valueObj, prop.PropertyType)));
         }
         await _db.HashSetAsync(PrefixKey(key), hashEntries.ToArray());
     }
@@ -410,7 +428,7 @@ internal sealed class RedisService : IRedisService, IDisposable
     public async Task HashSetFieldAsync<T, TField>(string key, Expression<Func<T, TField>> fieldExpression, TField value)
     {
         var fieldName = GetMemberName(fieldExpression);
-        await _db.HashSetAsync(PrefixKey(key), fieldName, value?.ToString() ?? string.Empty);
+        await _db.HashSetAsync(PrefixKey(key), fieldName, ToHashRedisValue(value, typeof(TField)));
     }
 
     /// <inheritdoc />
@@ -600,9 +618,9 @@ internal sealed class RedisService : IRedisService, IDisposable
 
     /// <inheritdoc />
     public async Task<long> ListInsertAsync<T>(string key, T pivot, T value, bool insertBefore = true) =>
-        await _db.ListInsertBeforeAsync(PrefixKey(key),
-            insertBefore ? ToRedisValue(pivot) : ToRedisValue(pivot),
-            insertBefore ? ToRedisValue(value) : ToRedisValue(value));
+        insertBefore
+            ? await _db.ListInsertBeforeAsync(PrefixKey(key), ToRedisValue(pivot), ToRedisValue(value))
+            : await _db.ListInsertAfterAsync(PrefixKey(key), ToRedisValue(pivot), ToRedisValue(value));
 
     /// <inheritdoc />
     public async Task<long> ListRemoveAsync<T>(string key, T value, long count = 0) =>
@@ -1043,9 +1061,9 @@ internal sealed class RedisService : IRedisService, IDisposable
         return (long)result == 1;
     }
 
-    // ==================== 分布式锁（Redlock 增强） ====================
+    // ==================== 单 Redis 实例分布式锁 ====================
 
-    /// <summary>Redlock 推荐的默认重试基础延迟</summary>
+    /// <summary>默认重试基础延迟</summary>
     private static readonly TimeSpan DefaultRetryDelay = TimeSpan.FromMilliseconds(200);
 
     /// <inheritdoc />
@@ -1105,7 +1123,7 @@ internal sealed class RedisService : IRedisService, IDisposable
 
             if (i < retryCount)
             {
-                // Redlock 推荐：随机化退避延迟，避免多客户端惊群效应
+                // 随机化退避延迟，避免多客户端惊群效应
                 var jitter = TimeSpan.FromMilliseconds(
                     Random.Shared.Next(0, (int)baseDelay.TotalMilliseconds));
                 await Task.Delay(baseDelay + jitter, cancellationToken);
@@ -1393,15 +1411,31 @@ internal sealed class RedisService : IRedisService, IDisposable
 
     private static TField ConvertField<TField>(RedisValue redisValue)
     {
-        var targetType = typeof(TField);
+        return (TField?)ConvertRedisValue(redisValue, typeof(TField))!;
+    }
+
+    private static RedisValue ToHashRedisValue(object? value, Type targetType)
+    {
+        if (value is null) return RedisValue.EmptyString;
+
         var underlyingType = Nullable.GetUnderlyingType(targetType) ?? targetType;
 
         if (underlyingType.IsEnum)
-        {
-            return (TField)Enum.ToObject(underlyingType, (long)redisValue);
-        }
+            return Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture);
 
-        return (TField)Convert.ChangeType(redisValue.ToString(), underlyingType);
+        if (underlyingType == typeof(DateTime))
+            return ((DateTime)value).ToString("O", CultureInfo.InvariantCulture);
+
+        if (underlyingType == typeof(DateTimeOffset))
+            return ((DateTimeOffset)value).ToString("O", CultureInfo.InvariantCulture);
+
+        if (underlyingType == typeof(bool))
+            return ((bool)value) ? "true" : "false";
+
+        if (value is IFormattable formattable)
+            return formattable.ToString(null, CultureInfo.InvariantCulture);
+
+        return value.ToString() ?? string.Empty;
     }
 
     private static object? ConvertRedisValue(RedisValue value, Type targetType)
@@ -1410,42 +1444,47 @@ internal sealed class RedisService : IRedisService, IDisposable
             return null;
 
         var underlyingType = Nullable.GetUnderlyingType(targetType) ?? targetType;
+        var valueString = value.ToString();
+
+        if (valueString.Length == 0 && Nullable.GetUnderlyingType(targetType) is not null)
+            return null;
 
         if (underlyingType.IsEnum)
         {
-            return Enum.ToObject(underlyingType, (long)value);
+            return long.TryParse(valueString, NumberStyles.Integer, CultureInfo.InvariantCulture, out var enumValue)
+                ? Enum.ToObject(underlyingType, enumValue)
+                : Enum.Parse(underlyingType, valueString, ignoreCase: true);
         }
 
         if (underlyingType == typeof(DateTime))
         {
-            if (DateTime.TryParse(value.ToString(), out var dt))
+            if (DateTime.TryParse(valueString, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dt))
                 return dt;
             return null;
         }
 
         if (underlyingType == typeof(DateTimeOffset))
         {
-            if (DateTimeOffset.TryParse(value.ToString(), out var dto))
+            if (DateTimeOffset.TryParse(valueString, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto))
                 return dto;
             return null;
         }
 
         if (underlyingType == typeof(bool))
         {
-            var str = value.ToString();
-            if (bool.TryParse(str, out var b))
+            if (bool.TryParse(valueString, out var b))
                 return b;
-            return str == "1";
+            return valueString == "1";
         }
 
         if (underlyingType == typeof(Guid))
         {
-            if (Guid.TryParse(value.ToString(), out var g))
+            if (Guid.TryParse(valueString, out var g))
                 return g;
             return null;
         }
 
-        return Convert.ChangeType(value.ToString(), underlyingType);
+        return Convert.ChangeType(valueString, underlyingType, CultureInfo.InvariantCulture);
     }
 
     public void Dispose()
